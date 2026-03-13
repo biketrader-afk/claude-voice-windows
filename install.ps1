@@ -11,6 +11,12 @@
     This script installs SoX for Windows audio capture and patches cli.js to
     enable the SoX fallback path using the waveaudio driver.
 
+    Patches 1-3 use exact string matching for the win32 platform blocks (stable
+    across CLI versions). Patches 4-6 first attempt exact string matching for the
+    originally tested CLI version, then fall back to regex patterns anchored on
+    stable string literals (not minified variable names) so they survive across
+    CLI builds where the minifier assigns different identifiers.
+
 .NOTES
     Run from an elevated PowerShell prompt (Admin) if winget requires it.
     After running, restart your terminal and Claude Code session.
@@ -83,16 +89,38 @@ function Install-SoX {
     }
 }
 
+# Applies a regex-based patch with match-count safety.
+# Returns $true if the patch was applied, $false otherwise.
+function Apply-RegexPatch {
+    param(
+        [ref]$Content,
+        [string]$Pattern,
+        [string]$Replacement,
+        [string]$Label
+    )
+    $regexMatches = [regex]::Matches($Content.Value, $Pattern)
+    if ($regexMatches.Count -eq 1) {
+        $Content.Value = [regex]::Replace($Content.Value, $Pattern, $Replacement)
+        Write-Host "  [+] ${Label} (regex fallback)" -ForegroundColor Green
+        return $true
+    } elseif ($regexMatches.Count -gt 1) {
+        Write-Host "  [!] ${Label}: regex matched $($regexMatches.Count) locations, skipped for safety" -ForegroundColor Yellow
+        return $false
+    }
+    # 0 matches: already patched or pattern changed beyond recognition
+    return $false
+}
+
 function Install-Patch {
     param([string]$CliPath)
 
     Write-Host "`n[2/3] Patching cli.js..." -ForegroundColor Cyan
     Write-Host "  File: $CliPath"
 
-    if (Test-Patched $CliPath) {
-        Write-Host "  Already patched!" -ForegroundColor Green
-        return $true
-    }
+    # Don't short-circuit on PATCH_MARKER alone — patches 1-3 may have applied
+    # on a previous run (inserting the marker) while patches 4-6 silently failed
+    # due to minified variable name changes. Each patch is independently
+    # idempotent, so running them all is safe.
 
     # Backup
     $backup = "$CliPath.voice-patch-backup"
@@ -104,6 +132,10 @@ function Install-Patch {
     $content = [System.IO.File]::ReadAllText($CliPath)
     $patchCount = 0
 
+    # ── Patches 1-3: Exact string match ──────────────────────────────────
+    # These match on full human-readable error strings that are stable across
+    # CLI versions regardless of minification.
+
     # Patch 1: checkRecordingAvailability — remove win32 early-reject
     $old1 = 'if(process.platform==="win32")return{available:!1,reason:"Voice recording requires the native audio module, which could not be loaded."};'
     $new1 = '/* PATCHED: allow SoX fallback on Windows */'
@@ -111,6 +143,8 @@ function Install-Patch {
         $content = $content.Replace($old1, $new1)
         $patchCount++
         Write-Host "  [+] Patch 1: Removed Windows block in checkRecordingAvailability"
+    } else {
+        Write-Host "  [-] Patch 1: skipped (already applied or pattern changed)" -ForegroundColor DarkGray
     }
 
     # Patch 2: checkVoiceDependencies — remove win32 early-reject
@@ -120,6 +154,8 @@ function Install-Patch {
         $content = $content.Replace($old2, $new2)
         $patchCount++
         Write-Host "  [+] Patch 2: Removed Windows block in checkVoiceDependencies"
+    } else {
+        Write-Host "  [-] Patch 2: skipped (already applied or pattern changed)" -ForegroundColor DarkGray
     }
 
     # Patch 3: startRecording — remove win32 early-return
@@ -129,44 +165,100 @@ function Install-Patch {
         $content = $content.Replace($old3, $new3)
         $patchCount++
         Write-Host "  [+] Patch 3: Removed Windows block in startRecording"
+    } else {
+        Write-Host "  [-] Patch 3: skipped (already applied or pattern changed)" -ForegroundColor DarkGray
     }
 
-    # Patch 4: m7z spawn — use sox -t waveaudio default on Windows
+    # ── Patches 4-6: Exact string match with regex fallback ──────────────
+    # These patches target code that contains minified variable names which
+    # change across CLI builds. Each patch first tries an exact string match
+    # (for the originally tested CLI version), then falls back to a regex
+    # anchored on stable string literals like "rec", "sox (rec command)", and
+    # {stdio:["pipe","pipe","pipe"]}.
+    #
+    # Regex capture groups use [\w$]+ to match JS identifiers, which may
+    # contain $ (valid in JavaScript, used by some minifiers).
+
+    # Patch 4: SoX recording spawn — use sox -t waveaudio default on Windows
     $old4 = 'let _=Y0q("rec",z,{stdio:["pipe","pipe","pipe"]})'
     $new4 = 'let soxCmd="rec",soxArgs=z;if(process.platform==="win32"){soxCmd="sox";soxArgs=["-t","waveaudio","default",...z]}let _=Y0q(soxCmd,soxArgs,{stdio:["pipe","pipe","pipe"]})'
     if ($content.Contains($old4)) {
         $content = $content.Replace($old4, $new4)
         $patchCount++
         Write-Host "  [+] Patch 4: Added waveaudio driver for Windows recording"
+    } else {
+        # Regex fallback: capture the spawn function name and args variable.
+        # The second arg is always a bare identifier because it's built via
+        # assignment + conditional .push(), which minifiers can't inline.
+        $p4 = '([\w$]+)\("rec",([\w$]+),\{stdio:\["pipe","pipe","pipe"\]\}\)'
+        $r4 = '$1(process.platform==="win32"?"sox":"rec",process.platform==="win32"?["-t","waveaudio","default",...$2]:$2,{stdio:["pipe","pipe","pipe"]})'
+        if (Apply-RegexPatch ([ref]$content) $p4 $r4 "Patch 4: Added waveaudio driver for Windows recording") {
+            $patchCount++
+        } else {
+            Write-Host "  [-] Patch 4: skipped (already applied or pattern changed)" -ForegroundColor DarkGray
+        }
     }
 
-    # Patch 5: dl("rec") → dl("sox") on Windows (dependency check)
+    # Patch 5: dependency check — look for sox instead of rec on Windows
     $old5 = 'if(!dl("rec"))q.push("sox (rec command)")'
     $new5 = 'if(!(process.platform==="win32"?dl("sox"):dl("rec")))q.push("sox (rec command)")'
     if ($content.Contains($old5)) {
         $content = $content.Replace($old5, $new5)
         $patchCount++
         Write-Host "  [+] Patch 5: Updated dependency check for Windows"
+    } else {
+        # Regex fallback: anchored on the stable "sox (rec command)" string literal.
+        $p5 = 'if\(!([\w$]+)\("rec"\)\)([\w$]+)\.push\("sox \(rec command\)"\)'
+        $r5 = 'if(!$1(process.platform==="win32"?"sox":"rec"))$2.push("sox (rec command)")'
+        if (Apply-RegexPatch ([ref]$content) $p5 $r5 "Patch 5: Updated dependency check for Windows") {
+            $patchCount++
+        } else {
+            Write-Host "  [-] Patch 5: skipped (already applied or pattern changed)" -ForegroundColor DarkGray
+        }
     }
 
-    # Patch 6: dl("rec") in availability check
+    # Patch 6: availability check — look for sox instead of rec on Windows
     $old6 = 'if(!dl("rec")){let q=w0q()'
     $new6 = 'if(!(process.platform==="win32"?dl("sox"):dl("rec"))){let q=w0q()'
     if ($content.Contains($old6)) {
         $content = $content.Replace($old6, $new6)
         $patchCount++
         Write-Host "  [+] Patch 6: Updated availability check for Windows"
+    } else {
+        # Regex fallback: anchored on "rec" + the {let structure.
+        $p6 = 'if\(!([\w$]+)\("rec"\)\)\{let ([\w$]+)=([\w$]+)\('
+        $r6 = 'if(!$1(process.platform==="win32"?"sox":"rec")){let $2=$3('
+        if (Apply-RegexPatch ([ref]$content) $p6 $r6 "Patch 6: Updated availability check for Windows") {
+            $patchCount++
+        } else {
+            Write-Host "  [-] Patch 6: skipped (already applied or pattern changed)" -ForegroundColor DarkGray
+        }
     }
 
-    if ($patchCount -eq 0) {
+    # ── Result ───────────────────────────────────────────────────────────
+
+    if ($patchCount -gt 0) {
+        [System.IO.File]::WriteAllText($CliPath, $content)
+        Write-Host "  Applied $patchCount patch(es)." -ForegroundColor Green
+        return $true
+    }
+
+    # No patches fired. Distinguish "already fully patched" from "nothing matched".
+    $hasMarker = $content.Contains($PATCH_MARKER)
+    $hasUnpatchedRec = $content.Contains('("rec")')
+    if ($hasMarker -and -not $hasUnpatchedRec) {
+        Write-Host "  Already fully patched!" -ForegroundColor Green
+        return $true
+    } elseif ($hasMarker -and $hasUnpatchedRec) {
+        Write-Host "  WARNING: Partially patched — some patches could not be applied." -ForegroundColor Yellow
+        Write-Host "  The win32 platform blocks were removed but the 'rec' command references" -ForegroundColor Yellow
+        Write-Host "  could not be updated. This CLI version may need manual patching." -ForegroundColor Yellow
+        return $false
+    } else {
         Write-Host "  WARNING: No patches matched. cli.js may have changed." -ForegroundColor Yellow
         Write-Host "  Claude Code version may be incompatible. Check for updates to this tool." -ForegroundColor Yellow
         return $false
     }
-
-    [System.IO.File]::WriteAllText($CliPath, $content)
-    Write-Host "  Applied $patchCount patches." -ForegroundColor Green
-    return $true
 }
 
 function Test-Voice {
